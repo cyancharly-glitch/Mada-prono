@@ -2636,6 +2636,7 @@ async function analyse6h(env) {
 }
 
 const sha = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+const sha1 = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-1", new TextEncoder().encode(s)))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 const PATCH = String.raw`<style>.tk{background:#fff;color:#111;border-radius:14px;margin:10px 0;overflow:hidden}.tk>div{padding:12px 14px;border-bottom:1px solid #e5e5e5}.tk small{display:block;color:#777}.tk .r{float:right;text-align:right}.tk .b{display:inline-block;margin-top:6px;padding:6px 10px;border-radius:6px;font-weight:700}.tk .ok{background:#00a04a;color:#fff}.tk .tag{padding:4px 10px;border-radius:6px;color:#fff}.tk button{width:auto}</style>
 <script>(function(){
@@ -2835,10 +2836,8 @@ var titre=ph.parentNode.querySelector('b');if(titre)titre.style.display='block';
 co.parentNode.style.display='none';ph.style.display='none';
 // ocr() unifié via window.mpOcr
 async function envoyer(L,tag,S){var ok=0,ko=0;S.textContent='Envoi des photos…';
-try{var c=await (await fetch('/api/photos')).json();if(!c.ok)throw 0}catch(e){S.textContent='⚠️ Photos non sauvegardées : connecte-toi dans Mon espace.';return}
-for(var i=0;i<L.length;i++){try{var fd=new FormData();fd.append('file',L[i]);fd.append('upload_preset',c.preset);
-var j=await (await fetch('https://api.cloudinary.com/v1_1/'+c.cloud+'/image/upload',{method:'POST',body:fd})).json();
-var q=await fetch('/api/photos',{method:'POST',body:JSON.stringify({url:j.secure_url,tag:({'1':'domicile','2':'exterieur','12':'commun','C':'cotes'})[tag]})});if(!q.ok)throw 0;ok++}catch(e){ko++}
+for(var i=0;i<L.length;i++){try{var fd=new FormData();fd.append('file',L[i]);fd.append('tag',({'1':'domicile','2':'exterieur','12':'commun','C':'cotes'})[tag]);
+var q=await fetch('/api/photos',{method:'POST',body:fd});if(!q.ok)throw 0;ok++}catch(e){ko++}
 S.textContent='☁️ '+ok+' sauvegardée(s)'+(ko?', ⚠️ '+ko+' échec(s)':'')+' sur '+L.length}}
 async function nette(f){var i=await createImageBitmap(f),k=Math.min(2,2400/i.width),c=d.createElement('canvas');c.width=i.width*k;c.height=i.height*k;var x=c.getContext('2d');x.filter='grayscale(1) contrast(1.4)';x.drawImage(i,0,0,c.width,c.height);var P=x.getImageData(0,0,c.width,c.height),q=P.data,m=0,j;for(j=0;j<q.length;j+=400)m+=q[j];if(m/(q.length/400)<110){for(j=0;j<q.length;j+=4){q[j]=255-q[j];q[j+1]=255-q[j+1];q[j+2]=255-q[j+2]}x.putImageData(P,0,0)}return c}
 [['🏠 Photos Domicile','1'],['✈️ Photos Extérieur','2'],['🤝 Photos des 2 équipes','12']].forEach(function(z){
@@ -5116,19 +5115,42 @@ export default {
     if (p === "/api/photos") {
       if (!proprio()) return json({ error: "Accès refusé" }, 401);
       if (!kv) return json({ error: "KV non lié" }, 500);
-      const cloud = env.CLOUDINARY_CLOUD_NAME || "ouhd61hy", list = JSON.parse((await kv.get("photos")) || "[]");
-      if (request.method === "POST") {
-        const b = await request.json(), u = String(b.url);
-        if (!u.startsWith("https://res.cloudinary.com/" + cloud + "/")) return json({ error: "Lien refusé" }, 400);
-        list.push(u);
-        await kv.put("photos", JSON.stringify(list));
-        if (["domicile", "exterieur", "commun", "cotes"].includes(b.tag)) {
-          const tags = JSON.parse((await kv.get("phototags")) || "{}");
-          tags[u] = b.tag;
-          await kv.put("phototags", JSON.stringify(tags));
-        }
+      const list = JSON.parse((await kv.get("photos")) || "[]");
+      if (request.method === "GET") return json({ ok: true, list });
+      if (request.method !== "POST") return json({ error: "Méthode non autorisée" }, 405);
+      const cloud = String(env.CLOUDINARY_CLOUD_NAME || "").trim();
+      const apiKey = String(env.CLOUDINARY_API_KEY || "").trim();
+      const apiSecret = String(env.CLOUDINARY_API_SECRET || "");
+      if (!/^[a-zA-Z0-9_-]+$/.test(cloud) || !apiKey || !apiSecret) return json({ error: "Configuration Cloudinary incomplète" }, 503);
+      if (Number(request.headers.get("Content-Length") || 0) > 11 * 1024 * 1024) return json({ error: "Photo trop volumineuse" }, 413);
+      let form;
+      try { form = await request.formData(); } catch { return json({ error: "Formulaire invalide" }, 400); }
+      const file = form.get("file"), tag = String(form.get("tag") || "");
+      if (!file || typeof file.size !== "number" || typeof file.type !== "string") return json({ error: "Photo manquante" }, 400);
+      if (file.size > 10 * 1024 * 1024) return json({ error: "Photo trop volumineuse" }, 413);
+      if (!["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "image/heic", "image/heif"].includes(file.type.toLowerCase())) return json({ error: "Format de photo non accepté" }, 415);
+      if (!["domicile", "exterieur", "commun", "cotes"].includes(tag)) return json({ error: "Type de photo invalide" }, 400);
+      const timestamp = Math.floor(Date.now() / 1000), folder = "mada-prono";
+      const signature = await sha1("folder=" + folder + "&timestamp=" + timestamp + apiSecret);
+      const uploadForm = new FormData();
+      uploadForm.append("file", file, file.name);
+      uploadForm.append("api_key", apiKey);
+      uploadForm.append("timestamp", String(timestamp));
+      uploadForm.append("folder", folder);
+      uploadForm.append("signature", signature);
+      const response = await fetch("https://api.cloudinary.com/v1_1/" + cloud + "/image/upload", { method: "POST", body: uploadForm });
+      const uploaded = await response.json().catch(() => null);
+      const u = String(uploaded && uploaded.secure_url || "");
+      if (!response.ok || !u.startsWith("https://res.cloudinary.com/" + cloud + "/")) {
+        console.warn("[Mada-Prono:photos] Cloudinary upload failed", response.status);
+        return json({ error: "Échec de l’envoi de la photo" }, 502);
       }
-      return json({ ok: true, cloud, preset: env.CLOUDINARY_UPLOAD_PRESET || "mada-prono", list });
+      list.push(u);
+      await kv.put("photos", JSON.stringify(list));
+      const tags = JSON.parse((await kv.get("phototags")) || "{}");
+      tags[u] = tag;
+      await kv.put("phototags", JSON.stringify(tags));
+      return json({ ok: true, url: u });
     }
 
     if (p === "/telegram" && request.method === "POST") {
