@@ -1,2 +1,14 @@
 # Mada-prono
 Worker.js
+
+## Configuration des photos
+
+L’envoi des photos passe par le Worker et nécessite les variables Cloudflare `CLOUDINARY_CLOUD_NAME` et `CLOUDINARY_API_KEY`, ainsi que le secret `CLOUDINARY_API_SECRET`. Le secret Cloudinary ne doit jamais être exposé au navigateur. Le Worker accepte les formats JPEG, PNG, WebP, GIF, AVIF et HEIC jusqu’à 10 Mo. L’ancien `CLOUDINARY_UPLOAD_PRESET` n’est plus utilisé ; désactive ou supprime tout preset autorisant les uploads non signés dans Cloudinary.
+
+## Utilisation et validation des pronostics
+
+Pour une analyse simple, sélectionne un match et lance le remplissage automatique ; les statistiques avancées du formulaire sont facultatives et peuvent rester vides. Les pronostics du propriétaire sont suivis automatiquement avec les cotes et probabilités au moment de l’analyse. Un marché ne peut être présenté comme opportunité qu’après au moins 50 pronostics réglés pour ce marché et un ROI historique positif. Cela réduit le risque, sans garantir de gains.
+
+Le résultat distingue les marchés ayant la probabilité estimée la plus élevée des « value bets » (écart favorable entre probabilité et cote), et affiche un graphique des buts attendus et des probabilités 1X2. Les boutons d’analyse des cartes de match ouvrent aussi le Moteur Central pour éviter deux verdicts indépendants. Le bouton du panier propose au plus trois marchés avec une cote disponible, un par famille de marché ; vérifie les cotes et la liste « Avant de miser » avant toute mise.
+
+Les cotes sont lues depuis un cache partagé et indiquent l’heure du relevé. L’actualisation automatique évite de solliciter les fournisseurs à chaque affichage ; une analyse tente un rafraîchissement si le relevé a plus de cinq minutes, avec une limite de fréquence côté client et serveur. Utilise le bouton d’actualisation manuelle si nécessaire ; une cote ancienne ou un échec est signalé, et doit être vérifié avant de miser.
