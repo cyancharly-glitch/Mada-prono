@@ -56,6 +56,39 @@ const pass = async (r) => {
   return new Response(await r.text(), { status: r.status, headers: h });
 };
 
+async function parseJsonLimited(request, maxBytes) {
+  const reader = request.body && request.body.getReader();
+  if (!reader) return { ok: false, status: 400, error: "Corps JSON manquant ou illisible" };
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        return { ok: false, status: 413, error: "Requête trop volumineuse" };
+      }
+      chunks.push(value);
+    }
+  } catch (e) {
+    console.warn("[Mada-Prono:analyse-body]", e?.message || e);
+    return { ok: false, status: 400, error: "Corps JSON illisible" };
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) };
+  } catch {
+    return { ok: false, status: 400, error: "JSON invalide" };
+  }
+}
+
 
 function htmlToText(h) {
   h = String(h).replace(/<(script|style|noscript|svg|iframe)[\s\S]*?<\/\1>/gi, " ").replace(/<!--[\s\S]*?-->/g, " ");
@@ -528,7 +561,19 @@ async function actualiserHistoriquePronostics(env, resultats) {
   const hist = JSON.parse((await env.DB.get(cle)) || "[]");
   let change = false;
   for (const p of hist) {
-    if (p.settled) continue;
+    if (p.settled) {
+      const score = String(p.score || "").match(/^(\d+)-(\d+)$/);
+      if (!score) continue;
+      const h = Number(score[1]), a = Number(score[2]);
+      for (const c of (p.candidates || [])) {
+        const asian = String(c.key || "").match(/^ah:(home|away):(-?\d+(?:\.\d+)?)$/);
+        if (!asian || Math.abs(Number(asian[2]) * 4) % 2 !== 1) continue;
+        const before = JSON.stringify([c.won ?? null, c.push === true, c.payout]);
+        settleAsianPrediction(c, h, a);
+        if (before !== JSON.stringify([c.won ?? null, c.push === true, c.payout])) change = true;
+      }
+      continue;
+    }
     const refTime = Number.isFinite(p.kickoff) && p.kickoff > 0 ? p.kickoff : Number(p.createdAt || 0);
     const maxDiff = Number.isFinite(p.kickoff) && p.kickoff > 0 ? 4 * 3600e3 : 8 * 864e5;
     const sameFixture = Number.isFinite(Number(p.fixtureId)) && Number(p.fixtureId) > 0;
@@ -607,15 +652,7 @@ async function actualiserHistoriquePronostics(env, resultats) {
       }
       const asian = k.match(/^ah:(home|away):(-?\d+(?:\.\d+)?)$/);
       if (asian && Number.isInteger(Number(asian[2]) * 4)) {
-        const difference = asian[1] === "home" ? h - a : a - h;
-        const line = Number(asian[2]), margin = difference + line;
-        const sign = (x) => x > 0 ? 1 : x < 0 ? -1 : 0;
-        const result = Number.isInteger(line * 2) ? sign(margin) : (sign(margin - 0.25) + sign(margin + 0.25)) / 2;
-        if (result === 0) { c.won = null; c.push = true; c.payout = 1; }
-        else {
-          c.won = result > 0;
-          c.payout = result === 1 ? Number(c.odd) : result === 0.5 ? (Number(c.odd) + 1) / 2 : result === -0.5 ? 0.5 : 0;
-        }
+        settleAsianPrediction(c, h, a);
       }
       if ((k === "dnbHome" || k === "dnbAway") && h === a) { c.won = null; c.push = true; c.payout = 1; }
       else if ((k === "dnbHome" || k === "dnbAway") && typeof c.won === "boolean") c.payout = c.won ? Number(c.odd) : 0;
@@ -661,6 +698,35 @@ function bilanFiabilite(hist) {
     statut: g.marches < 50 ? "ÉCHANTILLON INSUFFISANT" : g.marches < 100 ? "À SURVEILLER" : "ÉVALUABLE",
   }));
   return { totalPronostics: (hist || []).length, regles: "Résultats enregistrés après le coup d'envoi; aucune garantie de gains.", minimumEvaluation: 50, marches };
+}
+function asianSettlementResult(margin, line) {
+  const sign = (value) => value > 1e-9 ? 1 : value < -1e-9 ? -1 : 0;
+  const adjusted = margin + line;
+  return Math.abs(line * 4) % 2 === 1
+    ? (sign(adjusted - 0.25) + sign(adjusted + 0.25)) / 2
+    : sign(adjusted);
+}
+function settleAsianPrediction(candidate, homeGoals, awayGoals) {
+  const asian = String(candidate.key || "").match(/^ah:(home|away):(-?\d+(?:\.\d+)?)$/);
+  if (!asian) return false;
+  const line = Number(asian[2]);
+  if (!Number.isInteger(line * 4)) return false;
+  const margin = asian[1] === "home" ? homeGoals - awayGoals : awayGoals - homeGoals;
+  const result = asianSettlementResult(margin, line);
+  if (result === 0) {
+    candidate.won = null;
+    candidate.push = true;
+    candidate.payout = 1;
+  } else {
+    candidate.won = result > 0;
+    delete candidate.push;
+    const odd = Number(candidate.odd);
+    const validOdd = Number.isFinite(odd) && odd > 1;
+    candidate.payout = result === 1 ? (validOdd ? odd : null)
+      : result === 0.5 ? (validOdd ? (odd + 1) / 2 : null)
+        : result === -0.5 ? 0.5 : 0;
+  }
+  return true;
 }
 async function garder(env, brut) { // grands championnats + matchs votés
   const votes = new Set();
@@ -824,16 +890,21 @@ function moteurCentral(d) {
     const awayXg = checkRange(num(x.awayXg), 0, 6, `xG extérieur/match ${label}`);
     const awayXga = checkRange(num(x.awayXga), 0, 6, `xGA extérieur/match ${label}`);
     // Matchs saisis du plus récent au plus ancien : le poids est divisé par 2 tous les 4 matchs
-    const recent = (v) => {
-      const L = (String(v || "").match(/\d+(?:[.,]\d+)?/g) || []).map((t) => Number(t.replace(",", "."))).filter((n) => n <= 8).slice(0, 10);
+    const recent = (v, metric) => {
+      const L = (String(v || "").match(/[+-]?\d+(?:[.,]\d+)?/g) || []).map((t) => Number(t.replace(",", ".")));
+      if (!L.length) return null;
+      if (L.some((n) => !Number.isFinite(n) || n < 0 || n > 8)) {
+        warnings.push(`${metric} ${label} contient une valeur hors bornes (0–8) : série ignorée.`);
+        return null;
+      }
       if (L.length < 3) return null;
       let somme = 0, poids = 0;
-      L.forEach((n, i) => { const w = Math.pow(0.5, i / 4); somme += n * w; poids += w; });
+      L.slice(0, 10).forEach((n, i) => { const w = Math.pow(0.5, i / 4); somme += n * w; poids += w; });
       return Math.min(6, somme / poids);
     };
     const meler = (saison, r) => r === null ? saison : saison === null ? r : 0.65 * saison + 0.35 * r;
-    const xg = meler(xgSaison, recent(x.xgRecent));
-    const xga = meler(xgaSaison, recent(x.xgaRecent));
+    const xg = meler(xgSaison, recent(x.xgRecent, "xG récents"));
+    const xga = meler(xgaSaison, recent(x.xgaRecent, "xGA récents"));
     // Moyenne pondérée adaptative (jamais une addition) entre buts réels et xG / xGA
     // Sur petit échantillon (<12 matchs), xG/xGA est plus stable que les buts réels
     let wGoals = 0.50, wXg = 0.40;
@@ -1566,24 +1637,29 @@ function moteurCentral(d) {
     marketsProb.dnbHome = nonDraw > 0 ? marketsProb.home / nonDraw : 0.5;
     marketsProb.dnbAway = nonDraw > 0 ? marketsProb.away / nonDraw : 0.5;
 
-    const sg = (x) => (x > 1e-9 ? 1 : x < -1e-9 ? -1 : 0);
     const asianLines = [-1.5, -1, -0.5, -0.25, 0, 0.25, 0.5, 1, 1.5];
     const ahProbs = {};
     const ahPush = {};
+    const ahSettlements = {};
     for (const side of ["home", "away"]) {
       for (const line of asianLines) {
-        let winEq = 0, push = 0;
+        const outcome = { win: 0, halfWin: 0, push: 0, halfLoss: 0, loss: 0 };
         for (let i = 0; i <= maxGoals; i++) for (let j = 0; j <= maxGoals; j++) {
           const q = mat[i][j] / tot;
-          const z = (side === "home" ? i - j : j - i) + line;
-          const res = Math.abs(line * 4) % 2 === 1 ? (sg(z - 0.25) + sg(z + 0.25)) / 2 : sg(z);
-          if (res === 1) winEq += q;
-          else if (res === 0.5) { winEq += q * 0.5; push += q * 0.5; }
-          else if (res === 0) push += q;
-          else if (res === -0.5) push += q * 0.5;
+          const margin = side === "home" ? i - j : j - i;
+          const res = asianSettlementResult(margin, line);
+          if (res === 1) outcome.win += q;
+          else if (res === 0.5) outcome.halfWin += q;
+          else if (res === 0) outcome.push += q;
+          else if (res === -0.5) outcome.halfLoss += q;
+          else outcome.loss += q;
         }
-        ahProbs[`ah:${side}:${line}`] = push < 1 ? winEq / (1 - push) : 0.5;
-        ahPush[`ah:${side}:${line}`] = clamp(push, 0, 1);
+        const key = `ah:${side}:${line}`;
+        const refundedStake = outcome.push + 0.5 * (outcome.halfWin + outcome.halfLoss);
+        const winEquivalent = outcome.win + 0.5 * outcome.halfWin;
+        ahProbs[key] = refundedStake < 1 ? winEquivalent / (1 - refundedStake) : 0.5;
+        ahPush[key] = clamp(outcome.push, 0, 1);
+        ahSettlements[key] = outcome;
       }
     }
     const ehProbs = {};
@@ -1599,9 +1675,14 @@ function moteurCentral(d) {
       ehProbs[`eh:away:${line}`] = wa;
     }
     const pushProbs = { dnbHome: marketsProb.draw, dnbAway: marketsProb.draw, ...ahPush };
+    const settlementProbs = {
+      dnbHome: { win: marketsProb.home, halfWin: 0, push: marketsProb.draw, halfLoss: 0, loss: marketsProb.away },
+      dnbAway: { win: marketsProb.away, halfWin: 0, push: marketsProb.draw, halfLoss: 0, loss: marketsProb.home },
+      ...ahSettlements,
+    };
     const scoreProbs = Object.fromEntries(Object.entries(exactScores).map(([s, p]) => [`score:${s}`, p]));
     const topScores = Object.entries(exactScores).sort((x, y) => y[1] - x[1]).slice(0, 6).map(([score, p]) => ({ score, probability: +(p * 100).toFixed(2) }));
-    return { rhoSafe, rhoSource, maxGoals, marketsProb, ahProbs, ahPush, pushProbs, ehProbs, scoreProbs, topScores };
+    return { rhoSafe, rhoSource, maxGoals, marketsProb, ahProbs, ahPush, pushProbs, settlementProbs, ehProbs, scoreProbs, topScores };
   };
 
   // =====================================================================
@@ -1912,7 +1993,7 @@ function moteurCentral(d) {
   };
 
   // =====================================================================
-  // MODULE 7 — Calibration historique (auto-encadrée uniquement dès ≥ 50 réglés)
+  // MODULE 7 — Fiabilité historique & seuil d'éligibilité des marchés
   // =====================================================================
   const moduleCalibration = (calInput, bestKey) => {
     const fb = calInput && calInput.fiabilite ? calInput.fiabilite : null;
@@ -1943,41 +2024,12 @@ function moteurCentral(d) {
         status: validated ? "historique positif (≥ 50 paris réglés)" : "historique insuffisant ou ROI non positif",
       };
     };
-    const logit = (p) => Math.log(clamp(p, 0.02, 0.98) / (1 - clamp(p, 0.02, 0.98)));
-    const invLogit = (z) => 1 / (1 + Math.exp(-z));
-    // Correction douce logit uniquement si un marché a >= 50 paris réglés ET moyenne prévue + réussite
-    const adjustmentsByMarket = {};
-    let appliedCount = 0;
-    const marketKeys = [...new Set(marches.map((m) => m && m.marche).filter(Boolean))];
-    for (const key of marketKeys) {
-      const ms = statsFor(key);
-      if (!ms || !Number.isFinite(ms.echantillon) || ms.echantillon < 50) continue;
-      const moyennePrevue = Number.isFinite(ms.moyennePrevue) ? ms.moyennePrevue : ms.probabiliteMoyenne;
-      if (!Number.isFinite(ms.reussite) || !Number.isFinite(moyennePrevue)) continue;
-      const obs = clamp(ms.reussite / 100, 0.03, 0.97);
-      const pred = clamp(moyennePrevue / 100, 0.03, 0.97);
-      const shrink = ms.echantillon / (ms.echantillon + 50);
-      const deltaLogit = clamp((logit(obs) - logit(pred)) * shrink, -0.22, 0.22);
-      if (Math.abs(deltaLogit) > 0.01) {
-        adjustmentsByMarket[key] = { deltaLogit, sample: ms.echantillon, segment: ms.segmentKey || "global" };
-        appliedCount++;
-      }
-    }
-    const calibrateProb = (key, rawP) => {
-      const adj = adjustmentsByMarket[key];
-      if (!adj || typeof rawP !== "number" || !Number.isFinite(rawP)) return { prob: rawP, shift: 0, applied: false };
-      const calP = clamp(invLogit(logit(rawP) + adj.deltaLogit), rawP - 0.05, rawP + 0.05);
-      return { prob: clamp(calP, 0.0001, 0.9999), shift: +(calP - rawP).toFixed(4), applied: true };
-    };
-    const status = !fb
-      ? "Indisponible (aucun historique KV)"
-      : appliedCount > 0
-        ? `Auto-calibration douce active sur ${appliedCount} marché(s) (≥ 50 réglés)`
-        : marketStats
-          ? `${marketStats.statut} (${marketStats.echantillon} évalués${marketStats.roi !== null ? `, ROI ${marketStats.roi}%` : ""})`
-          : totalPronostics > 0
-            ? `${totalPronostics} pronostic(s) suivis — calibration active à partir de 50 réglés par marché`
-            : "En attente de résultats vérifiés (minimum 50)";
+    // Market-by-market shifts do not preserve the joint score distribution. Keep
+    // historical diagnostics and eligibility gates, but do not alter probabilities
+    // until calibration can be applied to the underlying score matrix.
+    const appliedCount = 0;
+    const calibrateProb = (key, rawP) => ({ prob: rawP, shift: 0, applied: false });
+    const status = "Calibration probabiliste suspendue : les probabilités restent celles de la grille cohérente.";
     const predictiveReliability = marketStats && Number.isFinite(marketStats.brier) && Number.isFinite(marketStats.echantillon)
       ? { market: marketStats.marche, sample: marketStats.echantillon, brier: marketStats.brier,
           level: marketStats.echantillon >= 100 ? "évaluable" : marketStats.echantillon >= 50 ? "provisoire" : "insuffisant" }
@@ -2101,7 +2153,8 @@ function moteurCentral(d) {
       ] : []),
     ];
     const pushMap = dc.pushProbs || {};
-    // Calibration puis remise en cohérence : les issues opposées totalisent toujours 100 %
+    const settlementMap = dc.settlementProbs || {};
+    // Historical corrections are suspended; keep the score-grid probabilities intact.
     const calMap = { ...allProbMap };
     const ajustes = new Set();
     if (calMod) for (const k of Object.keys(allProbMap)) {
@@ -2129,7 +2182,7 @@ function moteurCentral(d) {
       calMap.home /= t; calMap.draw /= t; calMap.away /= t;
       Object.assign(calMap, { doubleHome: calMap.home + calMap.draw, doubleAway: calMap.away + calMap.draw, double12: calMap.home + calMap.away, dnbHome: calMap.home / (calMap.home + calMap.away), dnbAway: calMap.away / (calMap.home + calMap.away) });
     }
-    // Les partitions 1X2 de chaque mi-temps restent normalisées après calibration.
+    // Keep the half-time partitions as generated by their Poisson distributions.
     for (const prefix of ["firstHalf", "secondHalf"]) {
       if (["Home", "Draw", "Away"].some((suffix) => ajustes.has(prefix + suffix))) {
         const sum = calMap[prefix + "Home"] + calMap[prefix + "Draw"] + calMap[prefix + "Away"];
@@ -2148,10 +2201,26 @@ function moteurCentral(d) {
       const dv = devigMap[key] || null;
       const fairProb = dv ? dv.fairProb : null;
       const fairEdge = dv ? prob - dv.fairProb : null;
-      // EV exacte pour 1 unité misée (tient compte du remboursement sur DNB / handicaps asiatiques entiers & quarts)
-      const ev = validOdd ? (1 - pushProb) * (prob * validOdd - 1) : null;
-      // Kelly exact tenant compte du push : f* = max(0, EV / (odd - 1))
-      const kellyFull = validOdd && ev !== null && ev > 0 ? clamp(ev / (validOdd - 1), 0, 0.5) : 0;
+      const settlement = settlementMap[key] || { win: prob, halfWin: 0, push: 0, halfLoss: 0, loss: 1 - prob };
+      const ev = validOdd ? settlement.win * (validOdd - 1)
+        + settlement.halfWin * (validOdd - 1) / 2
+        - settlement.halfLoss / 2
+        - settlement.loss : null;
+      const growthDerivative = (stake) => settlement.win * (validOdd - 1) / (1 + stake * (validOdd - 1))
+        + settlement.halfWin * (validOdd - 1) / 2 / (1 + stake * (validOdd - 1) / 2)
+        - settlement.halfLoss / 2 / (1 - stake / 2)
+        - settlement.loss / (1 - stake);
+      const exactKelly = () => {
+        if (!validOdd || ev === null || ev <= 0 || growthDerivative(0) <= 0) return 0;
+        let low = 0, high = 0.5;
+        if (growthDerivative(high) >= 0) return high;
+        for (let i = 0; i < 60; i++) {
+          const mid = (low + high) / 2;
+          if (growthDerivative(mid) > 0) low = mid; else high = mid;
+        }
+        return (low + high) / 2;
+      };
+      const kellyFull = exactKelly();
       const kellyQuarter = kellyFull * 0.25;
       const suggestedStakePct = validOdd && ev !== null && ev > 0 ? +Math.min(kellyQuarter * 100 * confFactor, MAX_SINGLE_STAKE_PCT).toFixed(2) : 0;
       return {
@@ -2160,6 +2229,8 @@ function moteurCentral(d) {
         rawProbability: +(rawProb * 100).toFixed(2),
         calibrationShift: calRes.applied ? +(calRes.shift * 100).toFixed(2) : 0,
         pushProbability: pushProb > 0 ? +(pushProb * 100).toFixed(2) : 0,
+        refundedStakeEquivalentPct: +((settlement.push + (settlement.halfWin + settlement.halfLoss) / 2) * 100).toFixed(2),
+        settlement: Object.fromEntries(Object.entries(settlement).map(([outcome, value]) => [outcome, +(value * 100).toFixed(2)])),
         odd: validOdd,
         oddRange: oddRangeOf(validOdd),
         coteTexte: validOdd ? validOdd.toFixed(2) : "cote indisponible",
@@ -2201,9 +2272,14 @@ function moteurCentral(d) {
     const integrityChecks = [];
     const addCheck = (id, label, ok, observed, expected) => integrityChecks.push({ id, label, ok: !!ok, observed, expected });
     const closeEnough = (a, b, tolerance = 0.015) => typeof a === "number" && typeof b === "number" && Math.abs(a - b) <= tolerance;
-    const probabilityEntries = Object.entries(allProbMap);
+    const probabilityEntries = Object.entries(calMap);
     const invalidProbabilities = probabilityEntries.filter(([, v]) => !validProbability(v)).map(([k]) => k);
     addCheck("probability_bounds", "Toutes les probabilités sont comprises entre 0 et 1", invalidProbabilities.length === 0, invalidProbabilities.length, 0);
+    const settlementFailures = Object.entries(settlementMap).filter(([, outcome]) => {
+      const values = ["win", "halfWin", "push", "halfLoss", "loss"].map((key) => outcome[key]);
+      return values.some((value) => !validProbability(value)) || !closeEnough(values.reduce((sum, value) => sum + value, 0), 1);
+    }).map(([key]) => key);
+    addCheck("settlement_partition", "Les issues de règlement des paris remboursables totalisent 100 %", settlementFailures.length === 0, settlementFailures, "Somme win/halfWin/push/halfLoss/loss = 100 %");
     const pHome = calMap.home, pDraw = calMap.draw, pAway = calMap.away;
     const sum1x2 = [pHome, pDraw, pAway].every((v) => typeof v === "number") ? pHome + pDraw + pAway : null;
     addCheck("1x2_partition", "La partition 1X2 totalise 100 %", sum1x2 !== null && closeEnough(sum1x2, 1), sum1x2 === null ? null : +(sum1x2 * 100).toFixed(3), 100);
@@ -2215,6 +2291,35 @@ function moteurCentral(d) {
     }
     addCheck("double_chance", "Les doubles chances correspondent au 1X2", closeEnough(calMap.doubleHome, pHome + pDraw) && closeEnough(calMap.doubleAway, pDraw + pAway) && closeEnough(calMap.double12, pHome + pAway), null, "1X=1+X ; X2=X+2 ; 12=1+2");
     addCheck("btts_partition", "BTTS Oui + Non totalise 100 %", closeEnough(calMap.btts + calMap.notBtts, 1), calMap.btts !== undefined && calMap.notBtts !== undefined ? +((calMap.btts + calMap.notBtts) * 100).toFixed(3) : null, 100);
+    const complimentaryPairs = [
+      ["totalEven", "totalOdd"], ["homeTeamEven", "homeTeamOdd"], ["awayTeamEven", "awayTeamOdd"],
+      ...["05", "15", "25", "35", "45", "55", "65"].map((t) => [`over${t}`, `under${t}`]),
+      ...["05", "15", "25", "35", "45"].flatMap((t) => [[`homeTeamOver${t}`, `homeTeamUnder${t}`], [`awayTeamOver${t}`, `awayTeamUnder${t}`]]),
+      ...["05", "15"].flatMap((t) => ["firstHalf", "secondHalf"].map((p) => [`${p}Over${t}`, `${p}Under${t}`])),
+      ...["65", "75", "85", "95", "105", "115", "125"].map((t) => [`cornersOver${t}`, `cornersUnder${t}`]),
+      ...["25", "35", "45", "55", "65", "75", "85"].flatMap((t) => [[`homeCornersOver${t}`, `homeCornersUnder${t}`], [`awayCornersOver${t}`, `awayCornersUnder${t}`]]),
+      ...["15", "25", "35", "45", "55", "65"].map((t) => [`cardsOver${t}`, `cardsUnder${t}`]),
+    ];
+    const pairFailures = complimentaryPairs.filter(([o, u]) => validProbability(calMap[o]) && validProbability(calMap[u]) && !closeEnough(calMap[o] + calMap[u], 1)).map(([o]) => o);
+    addCheck("complementary_markets", "Les marchés binaires complémentaires totalisent 100 %", pairFailures.length === 0, pairFailures, "Somme de chaque paire = 100 %");
+    const goalsBins = ["goals01", "goals23", "goals45", "goals6p"].map((k) => calMap[k]);
+    const goalsBinsSum = goalsBins.every((v) => typeof v === "number") ? goalsBins.reduce((sum, v) => sum + v, 0) : null;
+    addCheck("goal_count_partition", "Les tranches de buts couvrent tous les résultats", goalsBinsSum !== null && closeEnough(goalsBinsSum, 1), goalsBinsSum === null ? null : +(goalsBinsSum * 100).toFixed(3), 100);
+    const bttsCombos = calMap.winBttsHome + calMap.winBttsAway + calMap.drawBtts;
+    addCheck("btts_yes_combinations", "Les résultats BTTS oui totalisent la probabilité BTTS", closeEnough(bttsCombos, calMap.btts), +(bttsCombos * 100).toFixed(3), calMap.btts === undefined ? null : +(calMap.btts * 100).toFixed(3));
+    const noBttsCombos = calMap.winNoBttsHome + calMap.winNoBttsAway + calMap.drawNoBtts;
+    addCheck("btts_no_combinations", "Les résultats BTTS non totalisent la probabilité BTTS non", closeEnough(noBttsCombos, calMap.notBtts), +(noBttsCombos * 100).toFixed(3), calMap.notBtts === undefined ? null : +(calMap.notBtts * 100).toFixed(3));
+    const jointPartitions = [
+      ["homeOver15", "homeUnder15", "home"], ["homeOver25", "homeUnder25", "home"], ["homeOver35", "homeUnder35", "home"],
+      ["awayOver15", "awayUnder15", "away"], ["awayOver25", "awayUnder25", "away"], ["awayOver35", "awayUnder35", "away"],
+      ["drawOver25", "drawUnder25", "draw"],
+      ["dc1xOver25", "dc1xUnder25", "doubleHome"], ["dc1xOver35", "dc1xUnder35", "doubleHome"],
+      ["dcx2Over25", "dcx2Under25", "doubleAway"], ["dcx2Over35", "dcx2Under35", "doubleAway"],
+      ["dc12Over25", "dc12Under25", "double12"], ["dc12Over35", "dc12Under35", "double12"],
+      ["bttsOver25", "bttsUnder25", "btts"], ["notBttsOver25", "notBttsUnder25", "notBtts"],
+    ];
+    const jointFailures = jointPartitions.filter(([over, under, parent]) => [calMap[over], calMap[under], calMap[parent]].every((v) => typeof v === "number") && !closeEnough(calMap[over] + calMap[under], calMap[parent])).map(([over]) => over);
+    addCheck("joint_market_partitions", "Les marchés combinés restent inclus dans leur marché parent", jointFailures.length === 0, jointFailures, "La somme de chaque partition égale le marché parent");
     const ouPairs = ["05", "15", "25", "35", "45", "55", "65"].map((t) => [`over${t}`, `under${t}`]);
     const ouFailures = ouPairs.filter(([o, u]) => validProbability(calMap[o]) && validProbability(calMap[u]) && !closeEnough(calMap[o] + calMap[u], 1)).map(([o]) => o);
     addCheck("goals_over_under", "Les paires Over/Under des buts sont complémentaires", ouFailures.length === 0, ouFailures, "Somme de chaque paire = 100 %");
@@ -2225,11 +2330,12 @@ function moteurCentral(d) {
       probabilityCount: probabilityEntries.length,
       calculatedMarketCount: marketTable.length,
       marketsWithOdds: marketTable.filter((m) => m.odd !== null).length,
-      note: "Les marchés sans cote sont calculés mais ne peuvent pas recevoir de verdict de value. Les familles corners/cartons peuvent être indisponibles faute de données spécifiques.",
+      note: "Une intégrité invalide bloque les recommandations. Les marchés sans cote restent informatifs; corners/cartons peuvent manquer faute de données.",
     };
 
     // ZÉRO limitation de cote : toutes les cotes > 1 (< 1.40, 1.40–1.70, 1.70–3.00, > 3.00) sont évaluées
-    const candidates = marketTable.filter((m) => m.odd !== null && m.edge !== null).sort((x, y) => y.edge - x.edge || y.ev - x.ev);
+    const integrityOk = marketIntegrity.status === "PASS";
+    const candidates = integrityOk ? marketTable.filter((m) => m.odd !== null && m.edge !== null).sort((x, y) => y.edge - x.edge || y.ev - x.ev) : [];
     const hasOdds = candidates.length > 0;
     const historyEligible = candidates.filter((x) => x.ev >= 5 && x.edge > 0 && x.probability >= 5 && (x.fairEdge ?? x.edge) > 0 && (x.fairEdge ?? x.edge) <= 20 && v16.confidence >= 50 && v16.dataQuality >= 50);
     const eligible = historyEligible.filter((x) => x.historyValidation.validated);
@@ -2331,7 +2437,7 @@ function moteurCentral(d) {
       return false;
     };
 
-    const best = v16.qualityOk ? (eligible[0] || null) : null;
+    const best = v16.qualityOk && integrityOk ? (eligible[0] || null) : null;
     // Sélection de verdicts complémentaires COHÉRENTS (même match, familles variées, zéro contradiction)
     const coherentVerdicts = [];
     let conflictsFiltered = 0;
@@ -2355,7 +2461,7 @@ function moteurCentral(d) {
       }
     }
     const pickRange = (pred) => {
-      if (!v16.qualityOk) return null;
+      if (!v16.qualityOk || !integrityOk) return null;
       const rangeCandidates = candidates.filter(pred);
       if (!rangeCandidates.length) return null;
       const cand = rangeCandidates.find((x) => !best || !marketsConflict(best.key, x.key)) || rangeCandidates[0];
@@ -2375,6 +2481,8 @@ function moteurCentral(d) {
     const rankedByProbability = [...marketTable].sort((x, y) => y.probability - x.probability || (y.ev ?? -Infinity) - (x.ev ?? -Infinity));
     const reason = best
       ? `Meilleur écart positif sur toutes les cotes sans restriction (${best.oddRange} : ${best.edge > 0 ? "+" : ""}${best.edge} pts, EV ${best.ev > 0 ? "+" : ""}${best.ev} %, confiance ${v16.confidence}/100${best.probability < 30 ? " — cote élevée / variance plus forte" : ""}).`
+      : !integrityOk
+        ? "Contrôle d’intégrité des probabilités échoué : aucune recommandation de mise."
       : !v16.qualityOk
         ? "Qualité des données insuffisante (contrôle V16) : aucune mise recommandée."
         : !hasOdds
@@ -2422,7 +2530,7 @@ function moteurCentral(d) {
       stakes: rawStakes.map((x) => ({ key: x.key, label: x.label, suggestedStakePct: +(x.stake * normFactor).toFixed(2) })),
     };
     const consistency = {
-      coherent: true,
+      coherent: integrityOk,
       checkedEligible: eligible.length,
       conflictsFiltered,
       secondaryCount: Math.max(0, coherentVerdicts.length - 1),
@@ -2514,7 +2622,7 @@ function moteurCentral(d) {
     ...Object.fromEntries(Object.entries(halfTime.markets).map(([k, v]) => [k, +(v * 100).toFixed(2)])),
   };
 
-  // 7. Calibration historique auto-encadrée (n'ajuste rien sous 50 paris réglés par marché)
+  // 7. Fiabilité historique; calibration probabiliste suspendue jusqu'à une correction cohérente de la grille
   const calPre = moduleCalibration(d.calibration, null);
   // 8. Décision Finale Unique (devig + EV exacte + Kelly fractionné + non-contradiction)
   const dec = moduleDecisionFinale(allProbMap, dc, cc, v16, calPre);
@@ -2534,7 +2642,7 @@ function moteurCentral(d) {
     { id: "v16", name: "V16", role: "Contrôle qualité & confiance", summary: `Complétude Dom. ${v16.teamCompleteness.home.pct}% (${v16.teamCompleteness.home.filled}/${v16.teamCompleteness.home.total}) · Ext. ${v16.teamCompleteness.away.pct}% (${v16.teamCompleteness.away.filled}/${v16.teamCompleteness.away.total}) · Confiance ${v16.confidence}/100 (${v16.grade})${warnings.length ? ` · ${warnings.length} alerte(s)` : ""}` },
     { id: "xt", name: "xT", role: "Signal complémentaire plafonné intégré aux λ", summary: xtInfo.available ? `Δλ ${xtInfo.deltaHome >= 0 ? "+" : ""}${xtInfo.deltaHome.toFixed(3)} (cap ±${xtInfo.cap})` : xtInfo.reason },
     { id: "mi_temps", name: "Mi-temps", role: "Poisson par période à partir des xG/xGA temporels", summary: `1re MT λ ${halfTime.expected.firstHalfHome.toFixed(2)}/${halfTime.expected.firstHalfAway.toFixed(2)} · 2e MT ${halfTime.expected.secondHalfHome.toFixed(2)}/${halfTime.expected.secondHalfAway.toFixed(2)}${halfTime.estimatedFallback ? " · part estimée si données manquantes" : " · splits fournis"}` },
-    { id: "calibration", name: "Calibration", role: "Historique réel (marché + segments si ≥ 50)", summary: cal.status },
+    { id: "calibration", name: "Fiabilité historique", role: "Mesure & validation des marchés; calibration probabiliste suspendue", summary: cal.status },
     { id: "decision_finale", name: "Décision Finale", role: "Devig · EV exacte · Kelly 1/4 · cohérence", summary: dec.verdict.market ? `${dec.verdict.market} @ ${dec.verdict.odd} (mise ${dec.verdict.suggestedStakePct}%${dec.avgBookmakerMargin !== null ? `, marge ${dec.avgBookmakerMargin}%` : ""})` : dec.verdict.action },
   ];
 
@@ -2542,12 +2650,12 @@ function moteurCentral(d) {
     ok: true,
     engine: "SERVEUR-CENTRAL",
     orchestratedBy: "Moteur Central",
-    method: `Moteur Central unifié — 10 modules coordonnés (Ligue/Shrinkage · splits domicile/extérieur · 3C-E 30/35/20/15 · Elo/H2H · Dixon-Coles · NegBin Corners/Cartons · V16 · Calibration historique ≥50 · Devig/Kelly/Cohérence)`,
+    method: `Moteur Central unifié — 10 modules coordonnés (Ligue/Shrinkage · splits domicile/extérieur · 3C-E 30/35/20/15 · Elo/H2H · Dixon-Coles · NegBin Corners/Cartons · V16 · validation historique ≥50 · Devig/Kelly/Cohérence)`,
     modelLimitations: [
       "Les probabilités de mi-temps utilisent les xG/xGA par période lorsqu’ils sont fournis ; sinon une répartition prudente 45/55 est signalée comme estimation, pas comme observation.",
       "xT est un signal complémentaire plafonné ; il doit être renseigné à partir d’une source homogène et validé par backtest avant d’être considéré comme un gain prédictif.",
       "La dispersion empirique corners/cartons est calculée à partir des variances de ligue fournies ; à défaut, le modèle conserve ses paramètres de référence.",
-      "La calibration par ligue et tranche de cote ne s’active que si les métadonnées correspondantes sont enregistrées et si chaque segment atteint 50 résultats réglés."
+      "La calibration probabiliste est suspendue jusqu’à ce qu’elle préserve la cohérence de la grille complète; l’historique sert toujours aux diagnostics et aux seuils d’éligibilité."
     ],
     verdict: dec.verdict,
     modules,
@@ -3110,7 +3218,7 @@ function net(x){return x.toLowerCase().normalize('NFD').replace(/[^a-z]/g,'')}
 bt('📊 Appliquer le classement Elo',B,function(){elo=[0,0];window.__mpElo=null;return fetch('/p/elo/'+new Date().toISOString().slice(0,10)).then(function(r){if(!r.ok)throw Error('Elo indisponible');return r.text()}).then(function(t){var L=t.split('\n').map(function(l){return l.split(',')});
 var v=[0,1].map(function(i){var n=E[i].value||g('n'+(i+1)).value,x=L.find(function(c){return c[1]&&net(c[1])===net(n)});if(!x)throw Error('Club introuvable : '+n);return +x[4]});elo=v;window.__mpElo={home:v[0],away:v[1]};if(g('ceElo1'))g('ceElo1').value=Math.round(v[0]);if(g('ceElo2'))g('ceElo2').value=Math.round(v[1]);S.textContent='Elo : '+Math.round(v[0])+' contre '+Math.round(v[1])+'. Rempli dans Paramètres avancés et transmis au Moteur Central.'})});
 window.mpAjust=function(){return 1};
-bt('⏪ Calibration historique (Serveur Central)',B,function(){return fetch('/api/fiabilite').then(function(r){return r.json()}).then(function(b){var tot=b.totalPronostics||0,ms=b.marches||[];S.textContent='Calibration (module du Serveur Central) : '+tot+' pronostic(s) suivi(s)'+(ms.length?' · '+ms.map(function(x){return x.marche+': '+x.echantillon+' réglé(s), Brier '+x.brier+(x.roi!==null?', ROI '+x.roi+' %':'')}).join(' | '):' (en attente de résultats vérifiés).')})});
+bt('⏪ Fiabilité historique (Serveur Central)',B,function(){return fetch('/api/fiabilite').then(function(r){return r.json()}).then(function(b){var tot=b.totalPronostics||0,ms=b.marches||[];S.textContent='Fiabilité historique : '+tot+' pronostic(s) suivi(s)'+(ms.length?' · '+ms.map(function(x){return x.marche+': '+x.echantillon+' réglé(s), Brier '+x.brier+(x.roi!==null?', ROI '+x.roi+' %':'')}).join(' | '):' (en attente de résultats vérifiés).')})});
 var S=el('p','',B);S.style.whiteSpace='pre-wrap';
 // Spécialisation par championnat
 var push=pushP;window.pushP=function(x){var ok=push(x);if(ok&&String(x.id).indexOf('man-')===0){var G=LS('mp_ligue',{});G[x.match]=M[sel.value]?M[sel.value].league.name:g('comp').value;save('mp_ligue',G)}return ok};
@@ -3690,7 +3798,7 @@ const mg=document.querySelector('.mg');if(mg)mg.onclick=liste;
 const favoris=()=>{const E=ecran('fav','⭐ Favoris'),i=el('input'),b=el('button','','Ajouter une équipe'),L=lit('mada_fav');i.placeholder='Nom de l’équipe';b.type='button';b.onclick=()=>{const n=i.value.trim();if(n){ecrit('mada_fav',[...new Set([...L,n])]);favoris()}};E.c.append(i,b);let M=[];try{M=[...LIVE,...ALLF()]}catch(e){}
 L.forEach(n=>{const d=el('div','card'),x=el('button','','Retirer');x.type='button';x.onclick=()=>{ecrit('mada_fav',L.filter(y=>y!==n));favoris()};d.appendChild(el('h3','',n));const T=M.filter((m,k)=>(m.home+' '+m.away).toLowerCase().includes(n.toLowerCase())&&M.findIndex(y=>y.id===m.id)===k).slice(0,5);if(!T.length)d.appendChild(el('p','','Aucun match chargé.'));T.forEach(m=>d.appendChild(el('p','',m.home+' vs '+m.away+' · '+new Date(m.date).toLocaleString('fr-FR'))));d.appendChild(x);E.c.appendChild(d)})};
 const bb=document.querySelector('.bb');if(bb){const b=el('button');b.type='button';b.append(el('span','','⭐'),'Favoris');b.onclick=favoris;bb.appendChild(b)}
-// ajustement local mvAjuster désactivé : la calibration historique est intégrée au Moteur Central
+// ajustement local mvAjuster désactivé : l'historique reste disponible, la calibration probabiliste est suspendue
 window.mvAjuster=null;
 })()</script><style>
 /* réglages : interrupteurs */
@@ -4884,8 +4992,21 @@ export default {
     if (p === "/api/analyse-central") {
       const admin = proprio(); // les visiteurs peuvent calculer, seul le propriétaire enregistre
       if (request.method !== "POST") return json({ error: "Méthode non autorisée" }, 405);
-      const b = await request.json().catch(() => null);
-      if (!b || !b.home || !b.away) return json({ error: "Données du match manquantes" }, 400);
+      const parsed = await parseJsonLimited(request, 128 * 1024);
+      if (!parsed.ok) return json({ error: parsed.error }, parsed.status);
+      const b = parsed.value;
+      if (!b || typeof b !== "object" || Array.isArray(b)
+        || !b.home || typeof b.home !== "object" || Array.isArray(b.home)
+        || !b.away || typeof b.away !== "object" || Array.isArray(b.away)) {
+        return json({ error: "Données du match invalides ou manquantes" }, 400);
+      }
+      for (const team of [b.home, b.away]) {
+        if (team.players !== undefined && !Array.isArray(team.players)) return json({ error: "Liste de joueurs invalide" }, 400);
+        if ((team.players || []).length > 40) return json({ error: "Trop de joueurs pour une équipe" }, 413);
+        if ((team.players || []).some((player) => !player || typeof player !== "object" || Array.isArray(player))) {
+          return json({ error: "Fiche joueur invalide" }, 400);
+        }
+      }
       let cal = null;
       if (kv) {
         const hist = JSON.parse((await kv.get("mp:historique-pronostics")) || "[]");
@@ -6505,7 +6626,9 @@ function render(j){
     if(!list.length){var empty=h('tr'),td=h('td','','Aucun marché dans ce filtre.');td.colSpan=7;empty.appendChild(td);tb.appendChild(empty);return}
     list.forEach(function(m){
       var tr=h('tr');
-      tr.appendChild(h('td','',m.label+(m.pushProbability>0?' (remb. '+m.pushProbability+' %)':'')));
+      var marketCell=h('td','',m.label+(m.pushProbability>0?' (remb. '+m.pushProbability+' %)':''));
+      if(m.settlement)marketCell.title='Règlement : gain '+m.settlement.win+' % · demi-gain '+m.settlement.halfWin+' % · remboursement '+m.settlement.push+' % · demi-perte '+m.settlement.halfLoss+' % · perte '+m.settlement.loss+' %';
+      tr.appendChild(marketCell);
       tr.appendChild(h('td','',m.probability+' %'));
       tr.appendChild(h('td','',m.coteTexte));
       tr.appendChild(h('td','',m.impliedProbability!==null?m.impliedProbability+' %':'-'));
@@ -6572,7 +6695,7 @@ function render(j){
   // Calibration historique (module en lecture seule du Serveur Central)
   if(j.calibration&&j.calibration.fiabilite){
     var fb=j.calibration.fiabilite,ms=fb.marches||[],cc=h('details','ce-card');
-    cc.appendChild(h('summary','','📚 Fiabilité historique & calibration'));
+    cc.appendChild(h('summary','','📚 Fiabilité historique (calibration probabiliste suspendue)'));
     var selStat=v.key?ms.find(function(x){return x.marche===v.key}):null;
     cc.appendChild(h('p','','Pronostics suivis : '+(fb.totalPronostics||0)+' (minimum '+((fb.minimumEvaluation)||50)+' pour valider un marché)'));
     if(selStat){
