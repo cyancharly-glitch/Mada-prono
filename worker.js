@@ -2356,10 +2356,15 @@ function moteurCentral(d) {
     }
     const pickRange = (pred) => {
       if (!v16.qualityOk) return null;
-      const cand = eligible.find((x) => pred(x) && (!best || !marketsConflict(best.key, x.key)));
-      if (cand) return { ...cand, conflictsWithVerdict: false };
-      const alt = eligible.find(pred);
-      return alt ? { ...alt, conflictsWithVerdict: true } : null;
+      const rangeCandidates = candidates.filter(pred);
+      if (!rangeCandidates.length) return null;
+      const cand = rangeCandidates.find((x) => !best || !marketsConflict(best.key, x.key)) || rangeCandidates[0];
+      return {
+        ...cand,
+        conflictsWithVerdict: !!(best && marketsConflict(best.key, cand.key)),
+        meetsBetThreshold: historyEligible.some((x) => x.key === cand.key),
+        historyValidated: eligible.some((x) => x.key === cand.key),
+      };
     };
     const bestByRange = {
       low: pickRange((x) => x.odd < 1.40),
@@ -4849,7 +4854,7 @@ export default {
       const returnedFixtureId = entry.fixture ? Number(entry.fixture.id) : fixtureId;
       const mismatchWarning = returnedFixtureId !== fixtureId ? `Attention : cotes renvoyées pour un autre match (${returnedFixtureId} ≠ ${fixtureId}).` : null;
       const markets = {};
-      const otherMarkets = [];
+      const otherMarketsBySelection = new Map();
       const bookmakers = Array.isArray(entry.bookmakers) ? entry.bookmakers : [];
       for (const bk of bookmakers) {
         for (const bet of (bk.bets || [])) {
@@ -4857,11 +4862,22 @@ export default {
             const odd = Number(v.odd);
             if (!(odd > 1 && Number.isFinite(odd))) continue;
             const parsed = parseApiMarket(bet.name, v.value);
-            if (!parsed) { otherMarkets.push({ name: `${bet.name} : ${v.value}`, odd, bookmaker: bk.name }); continue; }
+            if (!parsed) {
+              const market = String(bet.name || "Autre marché").trim().slice(0, 120);
+              const selection = String(v.value || "").trim().slice(0, 120);
+              if (!selection) continue;
+              const key = market.toLocaleLowerCase() + "\u0000" + selection.toLocaleLowerCase();
+              const current = otherMarketsBySelection.get(key);
+              if (!current || odd > current.odd) otherMarketsBySelection.set(key, { market, selection, name: `${market} : ${selection}`, odd, bookmaker: String(bk.name || "").slice(0, 80) });
+              continue;
+            }
             if (!markets[parsed.key] || odd > markets[parsed.key].odd) markets[parsed.key] = { odd, label: parsed.label, group: parsed.group, bookmaker: bk.name };
           }
         }
       }
+      const otherMarkets = [...otherMarketsBySelection.values()]
+        .sort((a, b) => a.market.localeCompare(b.market) || a.selection.localeCompare(b.selection))
+        .map((market, index) => ({ ...market, key: "api-" + index }));
       const warning = mismatchWarning || staleWarning || (!bookmakers.length ? "Le match existe, mais aucun bookmaker n’a publié de cote pour cette rencontre." : (!Object.keys(markets).length && !otherMarkets.length ? "Les bookmakers n’ont renvoyé aucun marché exploitable pour ce match." : null));
       return json({ ok: true, fixtureId, returnedFixtureId, fetchedAt, fromCache, provider: data.__source || "API-Sports", bookmakersCount: bookmakers.length, responseCount: response.length, diagnostic: Object.keys(markets).length || otherMarkets.length ? "odds_loaded" : "no_bookmaker_markets", warning, markets, otherMarkets });
     }
@@ -6356,9 +6372,12 @@ function render(j){
   if(j.bestByRange){
     var br=[];
     [['< 1.40',j.bestByRange.low],['1.40–1.70',j.bestByRange.mid],['1.70–3.00',j.bestByRange.high],['> 3.00',j.bestByRange.veryHigh]].forEach(function(pair){
-      if(pair[1])br.push(pair[0]+' : '+pair[1].label+' @ '+pair[1].odd+' (EV '+(pair[1].ev>0?'+':'')+pair[1].ev+'%'+(pair[1].conflictsWithVerdict?', opposé au verdict principal':'')+')');
+      if(pair[1]){
+        var statut=pair[1].historyValidated?'historique positif validé':pair[1].meetsBetThreshold?'seuils atteints, historique non validé — test à blanc':'seuils non atteints — ne pas miser';
+        br.push(pair[0]+' : '+pair[1].label+' @ '+pair[1].odd+' (prob. '+pair[1].probability+' %, EV '+(pair[1].ev>0?'+':'')+pair[1].ev+' % · '+statut+(pair[1].conflictsWithVerdict?', opposé au verdict principal':'')+')');
+      }
     });
-    if(br.length)top.appendChild(h('p','','Repères par niveau de cote (aucune restriction) — '+br.join(' · ')));
+    if(br.length)top.appendChild(h('p','','Comparatif exploratoire par tranche de cote — ce n’est pas une recommandation; le verdict et les seuils restent prioritaires. '+br.join(' · ')));
   }
   if(j.consistency&&j.consistency.conflictsFiltered>0){
     top.appendChild(h('p','','🔒 Cohérence vérifiée : '+j.consistency.conflictsFiltered+' piste(s) contradictoire(s) écartée(s) automatiquement.'));
@@ -6507,7 +6526,7 @@ function render(j){
           var match=(val('n1')||'Domicile')+' vs '+(val('n2')||'Extérieur'),fid=autoState.fixtureId||String(match).toLowerCase().replace(/[^a-z0-9]+/g,'-');
           var ok=window.pushP({id:'man-central-'+fid+'-'+m.key,fixtureId:autoState.fixtureId||null,marketKey:m.key,match:match,bet:'Moteur central',val:m.label,odd:m.odd,p:m.probability/100});
           if(typeof majPanier==='function')majPanier();
-          choose.textContent=ok?'Ajouté':'Déjà ajouté';choose.disabled=true;
+          choose.textContent=ok?'Ajouté':'Non ajouté — vérifie la checklist, le pari à blanc ou le panier';choose.disabled=!!ok;
         };
         tdCart.appendChild(choose);
       }else tdCart.textContent='—';
@@ -6531,8 +6550,21 @@ function render(j){
   var tblWrap=h('div','ce-tbl-wrap');
   tbl.appendChild(tb);tblWrap.appendChild(tbl);mk.appendChild(tblWrap);
   if(autoState.otherMarkets&&autoState.otherMarkets.length){
-    var od=h('details');od.open=true;od.style.marginTop='6px';od.appendChild(h('summary','','Autres marchés API détectés ('+autoState.otherMarkets.length+')'));
-    autoState.otherMarkets.forEach(function(o){od.appendChild(h('p','',o.name+' — cote '+o.odd+' ('+o.bookmaker+')'))});
+    var od=h('details');od.open=true;od.style.marginTop='6px';od.appendChild(h('summary','','Autres marchés API détectés ('+autoState.otherMarkets.length+') — probabilité non calculée'));
+    autoState.otherMarkets.forEach(function(o){
+      var row=h('div','ce-mkt-row'),label=h('span','',o.name+' — '+Number(o.odd).toFixed(2)+(o.bookmaker?' ('+o.bookmaker+')':'')),choose=h('button','','Ajouter au panier');
+      choose.type='button';choose.style.cssText='width:auto!important;margin:0!important;padding:5px 8px!important;font-size:12px!important';
+      choose.setAttribute('aria-label','Ajouter '+o.name+' au panier; probabilité non calculée');
+      choose.onclick=function(ev){
+        ev.preventDefault();ev.stopPropagation();
+        if(typeof window.pushP!=='function'){choose.textContent='Indisponible';choose.disabled=true;return}
+        var match=(val('n1')||'Domicile')+' vs '+(val('n2')||'Extérieur'),fid=autoState.fixtureId||String(match).toLowerCase().replace(/[^a-z0-9]+/g,'-');
+        var ok=window.pushP({id:'man-central-'+fid+'-'+o.key,fixtureId:autoState.fixtureId||null,match:match,bet:o.market,val:o.selection,odd:o.odd});
+        if(typeof majPanier==='function')majPanier();
+        choose.textContent=ok?'Ajouté':'Non ajouté — vérifie la checklist, le pari à blanc ou le panier';choose.disabled=!!ok;
+      };
+      row.append(label,choose);od.appendChild(row);
+    });
     mk.appendChild(od);
   }
   R.appendChild(mk);
