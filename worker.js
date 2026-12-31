@@ -4778,7 +4778,7 @@ export default {
       return json(bilanFiabilite(hist));
     }
     if (p === "/api/match-markets") {
-      // Une copie partagée par tous. Les visiteurs lisent la copie ; seul le propriétaire la renouvelle (30 min).
+      // Une copie partagée par tous ; l'admin peut renouveler le relevé lorsqu'il est périmé.
       const admin = proprio();
       const u = new URL(request.url);
       const fixtureId = Number(u.searchParams.get("fixtureId"));
@@ -4863,7 +4863,7 @@ export default {
         }
       }
       const warning = mismatchWarning || staleWarning || (!bookmakers.length ? "Le match existe, mais aucun bookmaker n’a publié de cote pour cette rencontre." : (!Object.keys(markets).length && !otherMarkets.length ? "Les bookmakers n’ont renvoyé aucun marché exploitable pour ce match." : null));
-      return json({ ok: true, fixtureId, returnedFixtureId, fetchedAt, fromCache, provider: data.__source || "API-Sports", bookmakersCount: bookmakers.length, responseCount: response.length, diagnostic: Object.keys(markets).length || otherMarkets.length ? "odds_loaded" : "no_bookmaker_markets", warning, markets, otherMarkets: otherMarkets.slice(0, 80) });
+      return json({ ok: true, fixtureId, returnedFixtureId, fetchedAt, fromCache, provider: data.__source || "API-Sports", bookmakersCount: bookmakers.length, responseCount: response.length, diagnostic: Object.keys(markets).length || otherMarkets.length ? "odds_loaded" : "no_bookmaker_markets", warning, markets, otherMarkets });
     }
     if (p === "/api/analyse-central") {
       const admin = proprio(); // les visiteurs peuvent calculer, seul le propriétaire enregistre
@@ -5562,7 +5562,7 @@ function renderAutoStatus(){
       listWrap.appendChild(det);
     });
     if(autoState.otherMarkets&&autoState.otherMarkets.length){
-      var od=h('details','ce-mkt-det');
+      var od=h('details','ce-mkt-det');od.open=true;
       od.appendChild(h('summary','','Autres marchés détectés ('+autoState.otherMarkets.length+')'));
       autoState.otherMarkets.forEach(function(o){
         var row=h('div','ce-mkt-row');
@@ -5852,9 +5852,51 @@ function dessinerTerrain(){
     });
   });
 }
-var FORM={'4-3-3':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID28,50 MID50,56 MID72,50 ATT18,24 ATT50,18 ATT82,24','4-2-3-1':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID35,56 MID65,56 MID20,36 MID50,38 MID80,36 ATT50,18','4-4-2':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID15,46 MID38,50 MID62,50 MID85,46 ATT36,20 ATT64,20','4-1-4-1':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID50,60 MID15,38 MID38,42 MID62,42 MID85,38 ATT50,16','3-5-2':'GK50,90 DEF28,75 DEF50,77 DEF72,75 MID10,46 MID32,52 MID50,56 MID68,52 MID90,46 ATT36,20 ATT64,20','3-4-3':'GK50,90 DEF28,75 DEF50,77 DEF72,75 MID15,50 MID38,54 MID62,54 MID85,50 ATT18,24 ATT50,18 ATT82,24','5-3-2':'GK50,90 DEF10,66 DEF30,74 DEF50,77 DEF70,74 DEF90,66 MID28,48 MID50,52 MID72,48 ATT36,20 ATT64,20'};
+var FORM={'4-3-3':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID28,50 MID50,56 MID72,50 ATT18,24 ATT50,18 ATT82,24','4-2-3-1':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID35,56 MID65,56 MID20,36 MID50,38 MID80,36 ATT50,18','4-4-2':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID15,46 MID38,50 MID62,50 MID85,46 ATT36,20 ATT64,20','4-1-4-1':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID50,60 MID15,38 MID38,42 MID62,42 MID85,38 ATT50,16','3-5-2':'GK50,90 DEF28,75 DEF50,77 DEF72,75 MID10,46 MID32,52 MID50,56 MID68,52 MID90,46 ATT36,20 ATT64,20','3-4-3':'GK50,90 DEF28,75 DEF50,77 DEF72,75 MID15,50 MID38,54 MID62,54 MID85,50 ATT18,24 ATT50,18 ATT82,24','5-3-2':'GK50,90 DEF10,66 DEF30,74 DEF50,77 DEF70,74 DEF90,66 MID28,48 MID50,52 MID72,48 ATT36,20 ATT64,20','4-3-2-1':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID28,52 MID50,56 MID72,52 ATT35,34 ATT65,34 ATT50,18'};
 var formSel={},formBar=h('div');
+function creerComposition(team){
+  var input=document.getElementById('ceFormation_'+team),raw=String(input&&input.value||'').trim(),parts=raw.split(/[-–—]/).map(function(x){return Number(x.trim())});
+  if(parts.length<3||parts.length>5||parts.some(function(x){return !Number.isInteger(x)||x<1||x>5})||parts[0]<3||parts[0]>5||parts.reduce(function(a,b){return a+b},0)!==10){alert('Formation invalide : saisis par exemple 4-3-2-1 (les lignes hors gardien doivent totaliser 10 joueurs).');return}
+  raw=parts.join('-');
+  var existing=Array.from(plRows.querySelectorAll('.ce-prow')).filter(function(r){return r.querySelector('[data-k="team"]').value===team});
+  if(existing.length&&!confirm('Remplacer les joueurs déjà saisis pour cette équipe ?'))return;
+  existing.forEach(function(r){r.remove()});
+  var lines=[[{type:'GK',x:50,side:'C',index:0,count:1}]],tokens=['GK50,90'];
+  parts.forEach(function(count,index){
+    var type=index===0?'DEF':(parts.length===3?index===1?'MID':'ATT':index<parts.length-2?'MID':'ATT'),depth=Math.round(72-index*52/(parts.length-1)),line=[];
+    for(var i=0;i<count;i++){var x=count===1?50:Math.round(12+i*76/(count-1)),side=x<35?'G':x>65?'D':'C';line.push({type:type,x:x,side:side,index:i,count:count});tokens.push(type+x+','+depth)}
+    lines.push(line);
+  });
+  FORM[raw]=tokens.join(' ');
+  if(!Array.from(formSel[team].options).some(function(o){return o.value===raw}))formSel[team].add(new Option(raw,raw));
+  formSel[team].value=raw;formSel[team].dispatchEvent(new Event('change'));
+  function poste(s){
+    if(s.type==='GK')return 'Gardien';
+    if(s.type==='DEF')return s.index===0?'Latéral gauche':s.index===s.count-1?'Latéral droit':(s.side==='G'?'Défenseur central gauche':s.side==='D'?'Défenseur central droit':'Défenseur central');
+    if(s.type==='MID'){
+      if(s.count===1)return 'Milieu défensif';
+      if(s.count===2)return s.side==='G'?'Milieu central gauche':'Milieu central droit';
+      if(s.index===0)return 'Milieu gauche';
+      if(s.index===s.count-1)return 'Milieu droit';
+      if(s.count===3)return 'Milieu défensif';
+      if(s.count%2===0)return s.index<s.count/2?'Milieu central gauche':'Milieu central droit';
+      return s.index<Math.floor(s.count/2)?'Milieu central gauche':s.index>Math.floor(s.count/2)?'Milieu central droit':'Milieu défensif';
+    }
+    if(s.count===1)return 'Avant-centre';
+    if(s.count===2)return 'Second attaquant';
+    if(s.index===0)return 'Ailier gauche';
+    if(s.index===s.count-1)return 'Ailier droit';
+    return s.index===Math.floor(s.count/2)?'Avant-centre':'Second attaquant';
+  }
+  lines.forEach(function(line){line.forEach(function(slot){
+    var role=poste(slot),category=POSTES.filter(function(p){return p[0]===role})[0];
+    addPlayerRow({team:team,status:'starter',position:category?category[1]:slot.type,side:slot.side,poste:role});
+  })});
+  syncLsForTeam(team);
+  if(plRows.scrollIntoView)plRows.scrollIntoView({behavior:'smooth',block:'start'});
+}
 [['home','Formation domicile'],['away','Formation extérieur']].forEach(function(t){var l=h('label','',t[1]+' ');var x=h('select');[['','Automatique']].concat(Object.keys(FORM).map(function(k){return [k,k]})).forEach(function(o){x.appendChild(new Option(o[1],o[0]))});x.onchange=dessinerTerrain;formSel[t[0]]=x;l.appendChild(x);formBar.appendChild(l)});
+[['home','Domicile'],['away','Extérieur']].forEach(function(t){var wrap=h('div');wrap.style.cssText='display:flex;gap:6px;align-items:center;margin:4px 0';var label=h('label','',t[1]+' — formation à saisir');var input=h('input');input.id='ceFormation_'+t[0];input.type='text';input.value='4-3-2-1';input.maxLength=11;input.placeholder='4-3-2-1';input.setAttribute('aria-label','Formation '+t[1]);var build=h('button','','Créer les 11 postes');build.type='button';build.style.width='auto';build.onclick=function(){creerComposition(t[0])};label.appendChild(input);wrap.append(label,build);formBar.appendChild(wrap)});
 function placer(liste,forme){
   var cases=FORM[forme].split(' ').map(function(c){var m=c.match(/^([A-Z]+)(\d+),(\d+)$/);return {pos:m[1],x:+m[2],y:+m[3]}}),paires=[],prisC={},prisJ={},res=[];
   liste.forEach(function(p,j){cases.forEach(function(c,i){var cote=c.x<35?'G':c.x>65?'D':'C';paires.push({i:i,j:j,cout:(p.position===c.pos?0:(p.position==='GK'||c.pos==='GK')?100:10)+(p.side===cote?0:p.side==='C'||cote==='C'?1:2)})})});
@@ -6308,23 +6350,7 @@ function render(j){
     var probList=h('ol');
     likely.forEach(function(m){probList.appendChild(h('li','',m.label+' — '+m.probability+' %'+(m.odd!==null?' · cote '+Number(m.odd).toFixed(2):' · cote indisponible')))});
     probBox.appendChild(probList);
-    var addable=j.rankedByProbability.filter(function(m){return m.odd!==null&&m.group!=='Score exact'}),selected=[],groups={};
-    addable.forEach(function(m){if(selected.length>=3||groups[m.group])return;groups[m.group]=true;selected.push(m)});
-    if(selected.length){
-      var addBtn=h('button','','🛒 Ajouter les '+selected.length+' marchés les plus probables au panier');addBtn.type='button';
-      addBtn.onclick=function(){
-        if(typeof window.pushP!=='function'){probBox.appendChild(h('p','ce-warn','Ajout au panier indisponible dans cette version du site.'));return}
-        var added=0,match=(val('n1')||'Domicile')+' vs '+(val('n2')||'Extérieur'),fid=autoState.fixtureId||String(match).toLowerCase().replace(/[^a-z0-9]+/g,'-');
-        selected.forEach(function(m){
-          var ok=window.pushP({id:'man-central-'+fid+'-'+m.key,fixtureId:autoState.fixtureId||null,marketKey:m.key,match:match,bet:'Moteur central',val:m.label,odd:m.odd,p:m.probability/100});
-          if(ok)added++;
-        });
-        if(typeof majPanier==='function')majPanier();
-        addBtn.textContent=added?'✅ '+added+' marché(s) ajouté(s)':'ℹ️ Marchés déjà présents dans le panier';
-      };
-      probBox.appendChild(addBtn);
-      probBox.appendChild(h('small','','Jusqu’à un marché par famille, triés par probabilité estimée. Vérifie les cotes chez ton bookmaker avant de miser.'));
-    }else probBox.appendChild(h('p','','Aucun marché avec cote disponible à ajouter au panier.'));
+    probBox.appendChild(h('small','','Choisis toi-même un marché dans le tableau complet ci-dessous pour l’ajouter au panier. Une probabilité estimée ne garantit jamais le résultat.'));
     top.appendChild(probBox);
   }
   if(j.bestByRange){
@@ -6405,8 +6431,8 @@ function render(j){
   }
 
   // Tableau COMPLET des marchés du match entier (zéro troncature, zéro limite de cote)
-  var mk=h('details','ce-card');
-  var sm=j.statsMarkets||{total:(j.markets||[]).length,withOdds:(j.rankedMarkets||[]).length,valuePositive:(j.rankedMarkets||[]).filter(function(m){return m.ev>0}).length};
+  var mk=h('details','ce-card');mk.open=true;
+  var sm={total:(j.markets||[]).length,withOdds:(j.markets||[]).filter(function(m){return m.odd!==null}).length,valuePositive:(j.markets||[]).filter(function(m){return m.odd!==null&&m.ev>0}).length,avgBookmakerMargin:j.statsMarkets&&j.statsMarkets.avgBookmakerMargin};
   mk.appendChild(h('summary','','🎯 Marchés et cotes ('+sm.total+' analysés · '+sm.withOdds+' avec cote · '+sm.valuePositive+' en value +'+(sm.avgBookmakerMargin!==null&&sm.avgBookmakerMargin!==undefined?' · marge moy. book. '+sm.avgBookmakerMargin+' %':'')+')'));
   mk.appendChild(h('p','','Aucune limite de cote : < 1.40, 1.40–1.70, 1.70–3.00 et > 3.00 sont tous comparés (match entier + domicile + extérieur).'));
   if(j.marketCoverage&&j.marketCoverage.length){
@@ -6431,10 +6457,10 @@ function render(j){
     mk.appendChild(cov);
   }
   if(autoState.warning)mk.appendChild(h('div','ce-warn','⚠️ '+autoState.warning));
-  var allOrdered=(j.rankedMarkets||[]).concat((j.markets||[]).filter(function(m){return m.odd===null}));
+  var allOrdered=(j.markets||[]).filter(function(m){return m.odd!==null}).sort(function(a,b){return (b.probability||0)-(a.probability||0)}).concat((j.markets||[]).filter(function(m){return m.odd===null}));
   var bar=h('div');bar.style.cssText='display:flex;flex-wrap:wrap;gap:6px;margin:8px 0';
   var tbl=h('table','ce-tbl'),thead=h('thead'),trh=h('tr');
-  ['Marché','Prob.','Cote','Implic.','Écart','EV'].forEach(function(t){trh.appendChild(h('th','',t))});
+  ['Marché','Prob.','Cote','Implic.','Écart','EV','Panier'].forEach(function(t){trh.appendChild(h('th','',t))});
   thead.appendChild(trh);tbl.appendChild(thead);
   var tb=h('tbody');
   var filters=[
@@ -6457,7 +6483,7 @@ function render(j){
   function drawRows(pred){
     tb.textContent='';
     var list=allOrdered.filter(pred);
-    if(!list.length){var empty=h('tr'),td=h('td','','Aucun marché dans ce filtre.');td.colSpan=6;empty.appendChild(td);tb.appendChild(empty);return}
+    if(!list.length){var empty=h('tr'),td=h('td','','Aucun marché dans ce filtre.');td.colSpan=7;empty.appendChild(td);tb.appendChild(empty);return}
     list.forEach(function(m){
       var tr=h('tr');
       tr.appendChild(h('td','',m.label+(m.pushProbability>0?' (remb. '+m.pushProbability+' %)':'')));
@@ -6471,6 +6497,21 @@ function render(j){
       var tdEv=h('td',m.ev>0?'ce-pos':'',evTxt);
       if(m.kellyQuarterPct!==undefined&&m.suggestedStakePct!==undefined)tdEv.title='Kelly 1/4 : '+m.kellyQuarterPct+' % · Mise conseillée : '+m.suggestedStakePct+' % du capital';
       tr.appendChild(tdEv);
+      var tdCart=h('td');
+      if(m.odd!==null&&m.key){
+        var choose=h('button','','Choisir');choose.type='button';choose.style.cssText='width:auto!important;margin:0!important;padding:5px 8px!important;font-size:12px!important';
+        choose.setAttribute('aria-label','Ajouter '+m.label+' au panier');
+        choose.onclick=function(ev){
+          ev.preventDefault();ev.stopPropagation();
+          if(typeof window.pushP!=='function'){choose.textContent='Indisponible';choose.disabled=true;return}
+          var match=(val('n1')||'Domicile')+' vs '+(val('n2')||'Extérieur'),fid=autoState.fixtureId||String(match).toLowerCase().replace(/[^a-z0-9]+/g,'-');
+          var ok=window.pushP({id:'man-central-'+fid+'-'+m.key,fixtureId:autoState.fixtureId||null,marketKey:m.key,match:match,bet:'Moteur central',val:m.label,odd:m.odd,p:m.probability/100});
+          if(typeof majPanier==='function')majPanier();
+          choose.textContent=ok?'Ajouté':'Déjà ajouté';choose.disabled=true;
+        };
+        tdCart.appendChild(choose);
+      }else tdCart.textContent='—';
+      tr.appendChild(tdCart);
       tb.appendChild(tr);
     });
   }
@@ -6484,13 +6525,14 @@ function render(j){
     };
     bar.appendChild(fb);
   });
-  drawRows(filters[0][1]);
+  drawRows(filters[1][1]);
+  if(bar.children[1]){bar.children[1].style.background='#007e3a';bar.children[1].style.color='#fff'}
   mk.appendChild(bar);
   var tblWrap=h('div','ce-tbl-wrap');
   tbl.appendChild(tb);tblWrap.appendChild(tbl);mk.appendChild(tblWrap);
   if(autoState.otherMarkets&&autoState.otherMarkets.length){
-    var od=h('details');od.style.marginTop='6px';od.appendChild(h('summary','','Autres marchés API détectés ('+autoState.otherMarkets.length+')'));
-    autoState.otherMarkets.slice(0,20).forEach(function(o){od.appendChild(h('p','',o.name+' — cote '+o.odd+' ('+o.bookmaker+')'))});
+    var od=h('details');od.open=true;od.style.marginTop='6px';od.appendChild(h('summary','','Autres marchés API détectés ('+autoState.otherMarkets.length+')'));
+    autoState.otherMarkets.forEach(function(o){od.appendChild(h('p','',o.name+' — cote '+o.odd+' ('+o.bookmaker+')'))});
     mk.appendChild(od);
   }
   R.appendChild(mk);

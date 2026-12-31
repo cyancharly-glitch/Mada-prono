@@ -1,6 +1,16 @@
 # Mada-prono
 Worker.js
 
+## Déploiement du Worker
+
+Le dépôt contient `cles.js` comme module de configuration sans identifiants. Configure les clés comme secrets/variables Cloudflare (`APISPORTS_KEY`, `GEMINI_KEY`, `GROQ_KEY`, `CODE`, etc.) plutôt que d'ajouter des clés réelles à ce fichier.
+
+## Compositions, marchés et cotes
+
+Dans l’analyse manuelle, saisis une formation (par exemple `4-3-2-1`) pour créer les 11 postes de chaque équipe, puis complète les noms et notes; les postes restent modifiables. Les marchés modélisés avec cotes s’affichent dans le tableau complet et s’ajoutent individuellement au panier. Les marchés fournis par le bookmaker mais non modélisés restent visibles avec leur cote, sans probabilité calculée.
+
+Les cotes d’un match sont chargées ensemble et partagées depuis le cache; l’actualisation ne fait pas une requête par marché. La fréquence et la couverture dépendent du fournisseur et de ses quotas : certains matchs n’ont pas tous les marchés. Vérifie l’heure du relevé et la cote chez le bookmaker. Une probabilité élevée ou une cote faible ne garantit pas un gain; le moteur conserve son seuil de qualité et peut conclure « ne pas miser ».
+
 ## Configuration des photos
 
 L’envoi des photos passe par le Worker et nécessite les variables Cloudflare `CLOUDINARY_CLOUD_NAME` et `CLOUDINARY_API_KEY`, ainsi que le secret `CLOUDINARY_API_SECRET`. Le secret Cloudinary ne doit jamais être exposé au navigateur. Le Worker accepte les formats JPEG, PNG, WebP, GIF, AVIF et HEIC jusqu’à 10 Mo. L’ancien `CLOUDINARY_UPLOAD_PRESET` n’est plus utilisé ; désactive ou supprime tout preset autorisant les uploads non signés dans Cloudinary.
