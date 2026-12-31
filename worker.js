@@ -5856,7 +5856,7 @@ var FORM={'4-3-3':'GK50,90 DEF15,72 DEF38,75 DEF62,75 DEF85,72 MID28,50 MID50,56
 var formSel={},formBar=h('div');
 function creerComposition(team){
   var input=document.getElementById('ceFormation_'+team),raw=String(input&&input.value||'').trim(),parts=raw.split(/[-–—]/).map(function(x){return Number(x.trim())});
-  if(parts.length<3||parts.length>5||parts.some(function(x){return !Number.isInteger(x)||x<1||x>5})||parts[0]<3||parts[0]>5||parts.reduce(function(a,b){return a+b},0)!==10){alert('Formation invalide : saisis par exemple 4-3-2-1 (les lignes hors gardien doivent totaliser 10 joueurs).');return}
+  if(parts.length<3||parts.length>5||parts.some(function(x){return !Number.isInteger(x)||x<1||x>5})||parts[0]<3||parts[0]>5||parts.reduce(function(a,b){return a+b},0)!==10){alert('Formation invalide : saisis par exemple 4-3-2-1. Les chiffres comptent 10 joueurs de champ ; le gardien est ajouté automatiquement pour 11 joueurs.');return}
   raw=parts.join('-');
   var existing=Array.from(plRows.querySelectorAll('.ce-prow')).filter(function(r){return r.querySelector('[data-k="team"]').value===team});
   if(existing.length&&!confirm('Remplacer les joueurs déjà saisis pour cette équipe ?'))return;
@@ -5896,7 +5896,7 @@ function creerComposition(team){
   if(plRows.scrollIntoView)plRows.scrollIntoView({behavior:'smooth',block:'start'});
 }
 [['home','Formation domicile'],['away','Formation extérieur']].forEach(function(t){var l=h('label','',t[1]+' ');var x=h('select');[['','Automatique']].concat(Object.keys(FORM).map(function(k){return [k,k]})).forEach(function(o){x.appendChild(new Option(o[1],o[0]))});x.onchange=dessinerTerrain;formSel[t[0]]=x;l.appendChild(x);formBar.appendChild(l)});
-[['home','Domicile'],['away','Extérieur']].forEach(function(t){var wrap=h('div');wrap.style.cssText='display:flex;gap:6px;align-items:center;margin:4px 0';var label=h('label','',t[1]+' — formation à saisir');var input=h('input');input.id='ceFormation_'+t[0];input.type='text';input.value='4-3-2-1';input.maxLength=11;input.placeholder='4-3-2-1';input.setAttribute('aria-label','Formation '+t[1]);var build=h('button','','Créer les 11 postes');build.type='button';build.style.width='auto';build.onclick=function(){creerComposition(t[0])};label.appendChild(input);wrap.append(label,build);formBar.appendChild(wrap)});
+[['home','Domicile'],['away','Extérieur']].forEach(function(t){var wrap=h('div');wrap.style.cssText='display:flex;gap:6px;align-items:center;margin:4px 0';var label=h('label','',t[1]+' — formation (gardien ajouté séparément)');var input=h('input');input.id='ceFormation_'+t[0];input.type='text';input.value='4-3-2-1';input.maxLength=11;input.placeholder='4-3-2-1';input.setAttribute('aria-label','Formation '+t[1]);var build=h('button','','Créer les 11 postes');build.type='button';build.style.width='auto';build.onclick=function(){creerComposition(t[0])};label.appendChild(input);wrap.append(label,build);formBar.appendChild(wrap)});
 function placer(liste,forme){
   var cases=FORM[forme].split(' ').map(function(c){var m=c.match(/^([A-Z]+)(\d+),(\d+)$/);return {pos:m[1],x:+m[2],y:+m[3]}}),paires=[],prisC={},prisJ={},res=[];
   liste.forEach(function(p,j){cases.forEach(function(c,i){var cote=c.x<35?'G':c.x>65?'D':'C';paires.push({i:i,j:j,cout:(p.position===c.pos?0:(p.position==='GK'||c.pos==='GK')?100:10)+(p.side===cote?0:p.side==='C'||cote==='C'?1:2)})})});
